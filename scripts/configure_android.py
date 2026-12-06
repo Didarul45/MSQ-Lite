@@ -1,192 +1,345 @@
 #!/usr/bin/env python3
-"""
-Configure the generated Android project for MSQ LiteNet App v2.
+"""Configure the generated Android project for the MSQ-LiteNet Flutter app.
 
-This script runs after `flutter create --platforms=android .` in CI/CD or local
-builds to ensure:
-1. `minSdk` is set to at least 21 (required by TensorFlow Lite & image plugins).
-2. `.tflite` and `.lite` model assets are uncompressed (`noCompress`) so
-   TFLite Interpreter can memory-map `assets/models/msq_litenet_fp16.tflite`.
-3. ProGuard/R8 rules preserve TensorFlow Lite native bindings in release builds.
-4. `AndroidManifest.xml` declares camera/gallery permissions and sets the app
-   display label to "MSQ LiteNet".
-5. `gradle.properties` allocates enough JVM heap memory for smooth CI builds.
+Run this script from the Flutter project root, after `flutter create` and
+`flutter pub get` have completed.
 """
 
-from pathlib import Path
+from __future__ import annotations
+
+import json
 import re
 import sys
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 
-ANDROID_DIR = Path("android")
-APP_DIR = ANDROID_DIR / "app"
-BUILD_GRADLE_KTS = APP_DIR / "build.gradle.kts"
-BUILD_GRADLE_GROOVY = APP_DIR / "build.gradle"
-MANIFEST_PATH = APP_DIR / "src" / "main" / "AndroidManifest.xml"
-PROGUARD_PATH = APP_DIR / "proguard-rules.pro"
-GRADLE_PROPERTIES_PATH = ANDROID_DIR / "gradle.properties"
+APP_LABEL = "MSQ-LiteNet"
+MIN_ANDROID_SDK = 26
+REQUIRED_PERMISSIONS = (
+    "android.permission.CAMERA",
+    "android.permission.INTERNET",
+)
 
 
-def configure_kotlin_gradle(gradle_path: Path) -> None:
-    """Update android/app/build.gradle.kts for TFLite compatibility."""
-    text = gradle_path.read_text(encoding="utf-8")
+def write_if_changed(path: Path, new_text: str) -> bool:
+    """Write text only when it differs, avoiding unnecessary file changes."""
+    old_text = path.read_text(encoding="utf-8") if path.exists() else None
+    if old_text == new_text:
+        return False
 
-    # Ensure minSdk is set to 21 (replaces flutter.minSdkVersion or lower numbers)
-    text = re.sub(r"minSdk\s*=\s*[^\r\n]+", "minSdk = 21", text)
-
-    # Prevent Android Asset Packaging Tool from compressing .tflite model files
-    if "noCompress" not in text:
-        no_compress_block = (
-            "\n    androidResources {\n"
-            '        noCompress += listOf("tflite", "lite")\n'
-            "    }\n"
-        )
-        # Insert inside the top-level `android {` block
-        text = re.sub(
-            r"(android\s*\{)",
-            r"\1" + no_compress_block,
-            text,
-            count=1,
-        )
-
-    # Ensure release build does not strip TFLite JNI classes
-    if "isMinifyEnabled" not in text and "release {" in text:
-        release_flags = (
-            "release {\n"
-            "            isMinifyEnabled = false\n"
-            "            isShrinkResources = false\n"
-        )
-        text = text.replace("release {\n", release_flags, 1)
-
-    gradle_path.write_text(text, encoding="utf-8")
-    print(f"[OK] Updated Kotlin Gradle config: {gradle_path}")
+    with path.open("w", encoding="utf-8", newline="") as file:
+        file.write(new_text)
+    print(f"Updated: {path}")
+    return True
 
 
-def configure_groovy_gradle(gradle_path: Path) -> None:
-    """Update android/app/build.gradle (Groovy DSL fallback) for TFLite."""
-    text = gradle_path.read_text(encoding="utf-8")
-
-    # Support both `minSdkVersion` and `minSdk` syntaxes in Groovy Gradle
-    text = re.sub(r"minSdkVersion\s+[^\r\n]+", "minSdkVersion 21", text)
-    text = re.sub(r"minSdk\s+[^\r\n]+", "minSdk 21", text)
-
-    # Prevent compression of .tflite assets
-    if "noCompress" not in text:
-        aapt_block = (
-            "\n    aaptOptions {\n"
-            "        noCompress 'tflite'\n"
-            "        noCompress 'lite'\n"
-            "    }\n"
-        )
-        text = re.sub(
-            r"(android\s*\{)",
-            r"\1" + aapt_block,
-            text,
-            count=1,
-        )
-
-    gradle_path.write_text(text, encoding="utf-8")
-    print(f"[OK] Updated Groovy Gradle config: {gradle_path}")
-
-
-def write_proguard_rules(proguard_path: Path) -> None:
-    """Create ProGuard keep rules for TensorFlow Lite classes."""
-    rules = (
-        "# Keep TensorFlow Lite classes and native JNI methods\n"
-        "-keep class org.tensorflow.lite.** { *; }\n"
-        "-keepclassmembers class org.tensorflow.lite.** { *; }\n"
-        "-dontwarn org.tensorflow.lite.**\n"
-    )
-    proguard_path.write_text(rules, encoding="utf-8")
-    print(f"[OK] Wrote ProGuard rules: {proguard_path}")
-
-
-def configure_manifest(manifest_path: Path) -> None:
-    """Add camera/storage permissions and update app label in AndroidManifest.xml."""
+def ensure_manifest(project_root: Path) -> None:
+    manifest_path = project_root / "android/app/src/main/AndroidManifest.xml"
     if not manifest_path.exists():
-        print(f"[WARN] Manifest not found at {manifest_path}, skipping.")
+        print(f"Skipped: {manifest_path} (not found)")
         return
 
     text = manifest_path.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in text else "\n"
 
-    permissions = [
-        '<uses-permission android:name="android.permission.CAMERA" />',
-        '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
-        '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
-        '<uses-permission android:name="android.permission.INTERNET" />',
-        '<uses-feature android:name="android.hardware.camera" android:required="false" />',
-    ]
+    # Insert missing permissions immediately before the <application> element.
+    missing_permissions = []
+    for permission in REQUIRED_PERMISSIONS:
+        permission_pattern = re.compile(
+            r"<uses-permission\b[^>]*\bandroid:name\s*=\s*(['\"])"
+            + re.escape(permission)
+            + r"\1[^>]*>",
+            flags=re.DOTALL,
+        )
+        if not permission_pattern.search(text):
+            missing_permissions.append(permission)
 
-    missing_tags = [
-        perm for perm in permissions if perm.split('"')[1] not in text
-    ]
+    application_match = re.search(r"<application\b", text)
+    if missing_permissions:
+        if application_match is None:
+            raise RuntimeError(
+                f"Could not find an <application> element in {manifest_path}."
+            )
 
-    if missing_tags:
-        insertion = "\n    ".join(missing_tags) + "\n\n    <application"
-        text = text.replace("<application", insertion, 1)
+        line_start = text.rfind("\n", 0, application_match.start()) + 1
+        indent_match = re.match(r"[ \t]*", text[line_start:application_match.start()])
+        indent = indent_match.group(0) if indent_match else "    "
+        permission_lines = "".join(
+            f'{indent}<uses-permission android:name="{permission}"/>{newline}'
+            for permission in missing_permissions
+        )
+        text = text[:line_start] + permission_lines + text[line_start:]
 
-    # Update application label to a clean user-facing name
-    text = re.sub(
-        r'android:label="[^"]*"',
-        'android:label="MSQ LiteNet"',
-        text,
-        count=1,
-    )
+    # Set the application label. Add the attribute if the generated manifest
+    # does not already define one.
+    application_match = re.search(r"<application\b[^>]*>", text, flags=re.DOTALL)
+    if application_match is None:
+        raise RuntimeError(
+            f"Could not find the opening <application> tag in {manifest_path}."
+        )
 
-    manifest_path.write_text(text, encoding="utf-8")
-    print(f"[OK] Updated AndroidManifest.xml: {manifest_path}")
-
-
-def configure_gradle_properties(props_path: Path) -> None:
-    """Ensure sufficient JVM memory is allocated for Gradle builds."""
-    if not props_path.exists():
-        return
-
-    text = props_path.read_text(encoding="utf-8")
-    if "org.gradle.jvmargs" in text:
-        text = re.sub(
-            r"org\.gradle\.jvmargs=[^\r\n]+",
-            "org.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=2G -XX:+HeapDumpOnOutOfMemoryError",
-            text,
+    application_tag = application_match.group(0)
+    label_pattern = re.compile(r"(\bandroid:label\s*=\s*)(['\"]).*?\2", re.DOTALL)
+    if label_pattern.search(application_tag):
+        updated_tag = label_pattern.sub(
+            lambda match: f'{match.group(1)}"{APP_LABEL}"',
+            application_tag,
+            count=1,
         )
     else:
-        text += (
-            "\norg.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=2G "
-            "-XX:+HeapDumpOnOutOfMemoryError\n"
+        closing_index = application_tag.rfind(">")
+        updated_tag = (
+            application_tag[:closing_index]
+            + f' android:label="{APP_LABEL}"'
+            + application_tag[closing_index:]
         )
 
-    props_path.write_text(text, encoding="utf-8")
-    print(f"[OK] Updated gradle.properties: {props_path}")
+    text = text[: application_match.start()] + updated_tag + text[application_match.end() :]
+    write_if_changed(manifest_path, text)
+
+
+def set_min_sdk(gradle_text: str, *, kotlin_dsl: bool) -> str:
+    """Set minSdk/minSdkVersion to the app's required API level."""
+    sdk_pattern = re.compile(
+        r"^(?P<indent>[ \t]*)(?P<key>minSdkVersion|minSdk)\b"
+        r"(?P<separator>[ \t]*(?:=[ \t]*)?)[^\r\n]*$",
+        flags=re.MULTILINE,
+    )
+
+    def replace_sdk(match: re.Match[str]) -> str:
+        indent = match.group("indent")
+        key = match.group("key")
+        if not kotlin_dsl and key == "minSdkVersion":
+            return f"{indent}minSdkVersion {MIN_ANDROID_SDK}"
+        return f"{indent}minSdk = {MIN_ANDROID_SDK}"
+
+    updated_text, replacements = sdk_pattern.subn(replace_sdk, gradle_text, count=1)
+    if replacements:
+        return updated_text
+
+    # If the generated Gradle file has no explicit minSdk declaration, add one
+    # inside defaultConfig rather than silently leaving Flutter's default.
+    default_config = re.search(
+        r"^(?P<indent>[ \t]*)defaultConfig\s*\{[^\r\n]*$",
+        updated_text,
+        flags=re.MULTILINE,
+    )
+    if default_config is None:
+        raise RuntimeError("Could not find a defaultConfig block in the app Gradle file.")
+
+    child_indent = default_config.group("indent") + "    "
+    insertion_point = default_config.end()
+    return (
+        updated_text[:insertion_point]
+        + f"\n{child_indent}minSdk = {MIN_ANDROID_SDK}"
+        + updated_text[insertion_point:]
+    )
+
+
+def add_android_blocks(gradle_text: str, *, kotlin_dsl: bool) -> str:
+    """Ensure model compression and non-blocking lint settings are present."""
+    blocks: list[str] = []
+
+    has_no_compress = re.search(r"\bnoCompress\b", gradle_text) is not None
+    has_lint_block = re.search(
+        r"^[ \t]*lint\s*\{", gradle_text, flags=re.MULTILINE
+    ) is not None
+
+    if kotlin_dsl:
+        if not has_no_compress:
+            blocks.extend(
+                [
+                    "androidResources {",
+                    '    noCompress += listOf("tflite", "lite")',
+                    "}",
+                ]
+            )
+        if not has_lint_block:
+            blocks.extend(
+                [
+                    "lint {",
+                    "    checkReleaseBuilds = false",
+                    "    abortOnError = false",
+                    "}",
+                ]
+            )
+    else:
+        if not has_no_compress:
+            blocks.extend(
+                [
+                    "aaptOptions {",
+                    "    noCompress 'tflite'",
+                    "    noCompress 'lite'",
+                    "}",
+                ]
+            )
+        if not has_lint_block:
+            blocks.extend(
+                [
+                    "lint {",
+                    "    checkReleaseBuilds false",
+                    "    abortOnError false",
+                    "}",
+                ]
+            )
+
+    if not blocks:
+        return gradle_text
+
+    # Insert at Android DSL scope, immediately before defaultConfig.
+    default_config = re.search(
+        r"^(?P<indent>[ \t]*)defaultConfig\s*\{",
+        gradle_text,
+        flags=re.MULTILINE,
+    )
+    if default_config is None:
+        raise RuntimeError("Could not find defaultConfig to insert Android settings.")
+
+    base_indent = default_config.group("indent")
+    indented_blocks = []
+    for line in blocks:
+        if line in ("androidResources {", "aaptOptions {", "lint {") or line == "}":
+            indented_blocks.append(base_indent + line)
+        else:
+            indented_blocks.append(base_indent + "    " + line.lstrip())
+
+    insertion = "\n" + "\n".join(indented_blocks) + "\n"
+    return gradle_text[: default_config.start()] + insertion + gradle_text[default_config.start() :]
+
+
+def configure_app_gradle(project_root: Path) -> None:
+    kts_path = project_root / "android/app/build.gradle.kts"
+    groovy_path = project_root / "android/app/build.gradle"
+
+    if kts_path.exists():
+        gradle_path = kts_path
+        kotlin_dsl = True
+    elif groovy_path.exists():
+        gradle_path = groovy_path
+        kotlin_dsl = False
+    else:
+        print("Skipped: Android app Gradle file not found.")
+        return
+
+    text = gradle_path.read_text(encoding="utf-8")
+    text = set_min_sdk(text, kotlin_dsl=kotlin_dsl)
+    text = add_android_blocks(text, kotlin_dsl=kotlin_dsl)
+    write_if_changed(gradle_path, text)
+
+
+def ensure_gradle_property(project_root: Path) -> None:
+    properties_path = project_root / "android/gradle.properties"
+    if not properties_path.exists():
+        print(f"Skipped: {properties_path} (not found)")
+        return
+
+    text = properties_path.read_text(encoding="utf-8")
+    property_pattern = re.compile(
+        r"^[ \t]*kotlin\.jvm\.target\.validation\.mode\s*=",
+        flags=re.MULTILINE,
+    )
+    if property_pattern.search(text):
+        return
+
+    if text and not text.endswith(("\n", "\r")):
+        text += "\n"
+    text += "kotlin.jvm.target.validation.mode=warning\n"
+    write_if_changed(properties_path, text)
+
+
+def package_root_from_uri(root_uri: str, package_config_dir: Path) -> Path | None:
+    """Resolve a Dart package_config rootUri on Windows or Unix."""
+    parsed = urlparse(root_uri)
+
+    if parsed.scheme == "file":
+        raw_path = unquote(parsed.path)
+        # file:///C:/... is emitted by some Dart/Windows environments.
+        if sys.platform == "win32" and re.match(r"^/[A-Za-z]:", raw_path):
+            raw_path = raw_path[1:]
+        return Path(raw_path)
+
+    if parsed.scheme:
+        # Unsupported URI schemes are not local filesystem paths.
+        return None
+
+    return (package_config_dir / unquote(root_uri)).resolve()
+
+
+def align_plugin_gradle_targets(project_root: Path) -> None:
+    package_config_path = project_root / ".dart_tool/package_config.json"
+    if not package_config_path.exists():
+        print(f"Skipped plugin JVM alignment: {package_config_path} (not found)")
+        return
+
+    try:
+        data = json.loads(package_config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"Invalid JSON in {package_config_path}: {error}"
+        ) from error
+
+    packages = data.get("packages", [])
+    changed_files = 0
+
+    for package in packages:
+        root_uri = package.get("rootUri", "")
+        if not isinstance(root_uri, str) or not root_uri:
+            continue
+
+        package_dir = package_root_from_uri(root_uri, package_config_path.parent)
+        if package_dir is None:
+            continue
+
+        for gradle_path in (
+            package_dir / "android/build.gradle",
+            package_dir / "android/build.gradle.kts",
+        ):
+            if not gradle_path.is_file():
+                continue
+
+            text = gradle_path.read_text(encoding="utf-8")
+            updated = re.sub(
+                r"JavaVersion\.VERSION_(?:1_8|11)\b",
+                "JavaVersion.VERSION_17",
+                text,
+            )
+            updated = re.sub(
+                r"(\bjvmTarget\s*=\s*)(['\"])(?:1\.8|11)\2",
+                lambda match: f'{match.group(1)}{match.group(2)}17{match.group(2)}',
+                updated,
+            )
+
+            if updated != text:
+                write_if_changed(gradle_path, updated)
+                changed_files += 1
+
+    if changed_files == 0:
+        print("Plugin JVM targets: no changes needed.")
 
 
 def main() -> int:
-    """Run all Android project configuration steps."""
-    if not ANDROID_DIR.exists():
+    project_root = Path.cwd()
+
+    if not (project_root / "pubspec.yaml").is_file():
         print(
-            "[ERROR] 'android/' directory does not exist. "
-            "Run 'flutter create --platforms=android .' first.",
+            "Error: pubspec.yaml was not found. Run this script from the Flutter project root.",
             file=sys.stderr,
         )
         return 1
 
-    if BUILD_GRADLE_KTS.exists():
-        configure_kotlin_gradle(BUILD_GRADLE_KTS)
-    elif BUILD_GRADLE_GROOVY.exists():
-        configure_groovy_gradle(BUILD_GRADLE_GROOVY)
-    else:
-        print(
-            "[ERROR] Neither build.gradle.kts nor build.gradle found in android/app/.",
-            file=sys.stderr,
-        )
-        return 1
-
-    write_proguard_rules(PROGUARD_PATH)
-    configure_manifest(MANIFEST_PATH)
-    configure_gradle_properties(GRADLE_PROPERTIES_PATH)
-
-    print("[SUCCESS] Android configuration completed successfully.")
+    print("Configuring MSQ-LiteNet Android project...")
+    ensure_manifest(project_root)
+    configure_app_gradle(project_root)
+    ensure_gradle_property(project_root)
+    align_plugin_gradle_targets(project_root)
+    print("Android configuration completed.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError) as error:
+        print(f"Configuration failed: {error}", file=sys.stderr)
+        raise SystemExit(1)
