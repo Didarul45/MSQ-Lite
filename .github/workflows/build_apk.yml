@@ -1,0 +1,59 @@
+name: Build MSQ-LiteNet Release APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build_android_apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Locate Flutter project directory
+        run: |
+          PUBSPEC=$(find . -maxdepth 3 -name "pubspec.yaml" | head -n 1)
+          if [ -z "$PUBSPEC" ]; then
+            echo "pubspec.yaml not found in repository."
+            ls -la
+            exit 1
+          fi
+          APP_DIR=$(dirname "$PUBSPEC")
+          echo "APP_DIR=$APP_DIR" >> $GITHUB_ENV
+
+      - name: Generate Android files
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter create --platforms=android --org com.msqlitenet --project-name msq_litenet_app .
+
+      - name: Install dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter pub get
+
+      - name: Configure Android Manifest, Gradle, and Plugin JVM Targets
+        working-directory: ${{ env.APP_DIR }}
+        run: python3 scripts/configure_android.py
+
+      - name: Build Release APK
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter build apk --release
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MSQ-LiteNet-Release-APK
+          path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/app-release.apk
