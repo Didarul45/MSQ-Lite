@@ -36,10 +36,8 @@ if kts_path.exists():
     kts_path.write_text(text, encoding="utf-8")
 elif groovy_path.exists():
     text = groovy_path.read_text(encoding="utf-8")
-    text = re.sub(r"minSdk\s*=?\s*[^
-]+", "minSdk = 26", text)
-    text = re.sub(r"minSdkVersion\s+[^
-]+", "minSdkVersion 26", text)
+    text = re.sub(r"minSdk\s*=?\s*[^]+", "minSdk = 26", text)
+    text = re.sub(r"minSdkVersion\s+[^]+", "minSdkVersion 26", text)
     if "noCompress" not in text:
         block = (
             "\n    aaptOptions {\n"
