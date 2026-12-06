@@ -21,8 +21,7 @@ groovy_path = Path("android/app/build.gradle")
 
 if kts_path.exists():
     text = kts_path.read_text(encoding="utf-8")
-    text = re.sub(r"minSdk\s*=\s*[^
-]+", "minSdk = 26", text)
+    text = re.sub(r"minSdk\s*=\s*[^]+", "minSdk = 26", text)
     if "noCompress" not in text:
         block = (
             '\n    androidResources {\n'
