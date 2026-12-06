@@ -1,76 +1,144 @@
-import json
 import re
 from pathlib import Path
-from urllib.parse import urlparse, unquote
 
-manifest_path = Path("android/app/src/main/AndroidManifest.xml")
-if manifest_path.exists():
+
+def configure_manifest() -> None:
+    manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+    if not manifest_path.exists():
+        print(f"Skipping: {manifest_path} not found.")
+        return
+
     text = manifest_path.read_text(encoding="utf-8")
-    perms = [
-        '<uses-permission android:name="android.permission.CAMERA"/>',
-        '<uses-permission android:name="android.permission.INTERNET"/>',
+
+    permissions = [
+        '<uses-permission android:name="android.permission.CAMERA" />',
+        '<uses-feature android:name="android.hardware.camera" android:required="false" />',
     ]
-    for p in perms:
-        if p not in text:
-            text = text.replace("<application", f"    {p}\n    <application", 1)
-    text = re.sub(r'android:label="[^"]*"', 'android:label="MSQ-LiteNet"', text, count=1)
+
+    for perm in permissions:
+        if perm not in text:
+            text = text.replace("<application", f"    {perm}\n\n    <application", 1)
+
     manifest_path.write_text(text, encoding="utf-8")
+    print("Updated AndroidManifest.xml successfully.")
 
-kts_path = Path("android/app/build.gradle.kts")
-groovy_path = Path("android/app/build.gradle")
 
-if kts_path.exists():
-    text = kts_path.read_text(encoding="utf-8")
-    text = re.sub(r"minSdk\s*=\s*[^]+", "minSdk = 26", text)
-    if "noCompress" not in text:
-        block = (
-            '\n    androidResources {\n'
-            '        noCompress += listOf("tflite", "lite")\n'
-            '    }\n'
-            '    lint {\n'
-            '        checkReleaseBuilds = false\n'
-            '        abortOnError = false\n'
-            '    }\n'
-        )
-        text = text.replace("defaultConfig {", block + "    defaultConfig {", 1)
-    kts_path.write_text(text, encoding="utf-8")
-elif groovy_path.exists():
-    text = groovy_path.read_text(encoding="utf-8")
-    text = re.sub(r"minSdk\s*=?\s*[^]+", "minSdk = 26", text)
-    text = re.sub(r"minSdkVersion\s+[^]+", "minSdkVersion 26", text)
-    if "noCompress" not in text:
-        block = (
-            "\n    aaptOptions {\n"
-            "        noCompress 'tflite'\n"
-            "        noCompress 'lite'\n"
-            "    }\n"
-            "    lint {\n"
-            "        checkReleaseBuilds false\n"
-            "        abortOnError false\n"
-            "    }\n"
-        )
-        text = text.replace("defaultConfig {", block + "    defaultConfig {", 1)
-    groovy_path.write_text(text, encoding="utf-8")
+def configure_app_gradle() -> None:
+    kts_path = Path("android/app/build.gradle.kts")
+    groovy_path = Path("android/app/build.gradle")
 
-gradle_props = Path("android/gradle.properties")
-if gradle_props.exists():
-    props_text = gradle_props.read_text(encoding="utf-8")
-    if "kotlin.jvm.target.validation.mode" not in props_text:
-        props_text += "\nkotlin.jvm.target.validation.mode=warning\n"
-        gradle_props.write_text(props_text, encoding="utf-8")
+    if kts_path.exists():
+        text = kts_path.read_text(encoding="utf-8")
 
-pkg_cfg = Path(".dart_tool/package_config.json")
-if pkg_cfg.exists():
-    data = json.loads(pkg_cfg.read_text(encoding="utf-8"))
-    for pkg in data.get("packages", []):
-        root_uri = pkg.get("rootUri", "")
-        if root_uri.startswith("file://"):
-            pkg_dir = Path(unquote(urlparse(root_uri).path))
-            for gfile in [pkg_dir / "android/build.gradle", pkg_dir / "android/build.gradle.kts"]:
-                if gfile.exists():
-                    gtext = gfile.read_text(encoding="utf-8")
-                    updated = re.sub(r"JavaVersion\.VERSION_(1_8|11)", "JavaVersion.VERSION_17", gtext)
-                    updated = re.sub(r'jvmTarget\s*=\s*["\'](1\.8|11)["\']', 'jvmTarget = "17"', updated)
-                    if updated != gtext:
-                        gfile.write_text(updated, encoding="utf-8")
-                        print(f"Aligned JVM target to 17 in {gfile}")
+        # Set minSdk = 26 (required for TFLite / ML Kit)
+        if re.search(r"minSdk\s*=\s*[^\n]+", text):
+            text = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk = 26", text)
+        elif re.search(r"minSdkVersion\s*=\s*[^\n]+", text):
+            text = re.sub(r"minSdkVersion\s*=\s*[^\n]+", "minSdkVersion = 26", text)
+
+        # Prevent compression of .tflite model files and disable R8 shrinking in release
+        extra_android_config = """
+    androidResources {
+        noCompress += listOf("tflite", "lite")
+    }
+"""
+        if "noCompress" not in text and "android {" in text:
+            text = text.replace("android {", f"android {{{extra_android_config}", 1)
+
+        if "buildTypes {" in text and "isMinifyEnabled" not in text:
+            text = re.sub(
+                r"(release\s*\{)",
+                r"\1\n            isMinifyEnabled = false\n            isShrinkResources = false",
+                text,
+                count=1,
+            )
+
+        kts_path.write_text(text, encoding="utf-8")
+        print("Updated android/app/build.gradle.kts successfully.")
+
+    elif groovy_path.exists():
+        text = groovy_path.read_text(encoding="utf-8")
+
+        if re.search(r"minSdkVersion\s+[^\n]+", text):
+            text = re.sub(r"minSdkVersion\s+[^\n]+", "minSdkVersion 26", text)
+        elif re.search(r"minSdk\s+[^\n]+", text):
+            text = re.sub(r"minSdk\s+[^\n]+", "minSdk 26", text)
+
+        if "noCompress" not in text and "android {" in text:
+            text = text.replace(
+                "android {",
+                'android {\n    aaptOptions {\n        noCompress "tflite", "lite"\n    }\n',
+                1,
+            )
+
+        groovy_path.write_text(text, encoding="utf-8")
+        print("Updated android/app/build.gradle successfully.")
+    else:
+        print("Warning: Neither build.gradle.kts nor build.gradle found in android/app/.")
+
+
+def configure_plugin_jvm_targets() -> None:
+    kts_path = Path("android/build.gradle.kts")
+    groovy_path = Path("android/build.gradle")
+
+    if kts_path.exists():
+        text = kts_path.read_text(encoding="utf-8")
+        marker = "// MSQ_LITE_JVM_TARGET_CONFIG"
+
+        if marker not in text:
+            jvm_block = f"""
+{marker}
+subprojects {{
+    tasks.withType<JavaCompile>().configureEach {{
+        sourceCompatibility = JavaVersion.VERSION_17.toString()
+        targetCompatibility = JavaVersion.VERSION_17.toString()
+    }}
+    tasks.configureEach {{
+        if (name.contains("Kotlin", ignoreCase = true)) {{
+            try {{
+                val getKotlinOptions = this::class.java.getMethod("getKotlinOptions")
+                val kotlinOptions = getKotlinOptions.invoke(this)
+                val setJvmTarget = kotlinOptions::class.java.getMethod("setJvmTarget", String::class.java)
+                setJvmTarget.invoke(kotlinOptions, "17")
+            }} catch (_: Exception) {{
+            }}
+        }}
+    }}
+}}
+"""
+            text = text.rstrip() + "\n" + jvm_block
+            kts_path.write_text(text, encoding="utf-8")
+            print("Configured plugin JVM targets (Java 17) in android/build.gradle.kts.")
+
+    elif groovy_path.exists():
+        text = groovy_path.read_text(encoding="utf-8")
+        marker = "// MSQ_LITE_JVM_TARGET_CONFIG"
+
+        if marker not in text:
+            jvm_block = f"""
+{marker}
+subprojects {{
+    tasks.withType(JavaCompile).configureEach {{
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }}
+    tasks.configureEach {{ task ->
+        if (task.name.toLowerCase().contains("kotlin")) {{
+            try {{
+                task.kotlinOptions.jvmTarget = "17"
+            }} catch (Exception ignored) {{
+            }}
+        }}
+    }}
+}}
+"""
+            text = text.rstrip() + "\n" + jvm_block
+            groovy_path.write_text(text, encoding="utf-8")
+            print("Configured plugin JVM targets (Java 17) in android/build.gradle.")
+
+
+if __name__ == "__main__":
+    configure_manifest()
+    configure_app_gradle()
+    configure_plugin_jvm_targets()
+    print("Android configuration completed.")
